@@ -1,5 +1,6 @@
 require('dotenv').config({ quiet: true });
 const fs = require('fs');
+const http = require('http');
 const path = require('path');
 const {
   Client,
@@ -7,6 +8,7 @@ const {
   Partials,
   Events,
   EmbedBuilder,
+  AttachmentBuilder,
   MessageFlags,
 } = require('discord.js');
 const cron = require('node-cron');
@@ -17,6 +19,10 @@ const CONFIG = {
   token: (process.env.TOKEN || process.env.DISCORD_BOT_TOKEN || '').trim().replace(/^["']|["']$/g, ''),
   guildId: process.env.GUILD_ID || process.env.DISCORD_GUILD_ID,
   channelId: process.env.CHANNEL_ID,
+  diceChannelId: (process.env.DICE_CHANNEL_ID || '').trim(),
+  artChannelId: (process.env.ART_CHANNEL_ID || '').trim(),
+  bridgeSecret: (process.env.FOUNDRY_BRIDGE_SECRET || '').trim(),
+  port: Number.parseInt(process.env.PORT || '3000', 10),
   pingRoleId: process.env.ROLE_ID || process.env.VISITOR_ROLE_ID || '',
   eventNameFilter: (process.env.EVENT_NAME_FILTER || '').trim(),
   timezone: process.env.TIMEZONE || 'Europe/Moscow',
@@ -471,6 +477,150 @@ client.on(Events.InteractionCreate, async interaction => {
   }
 });
 
+// ====================== FOUNDRY VTT HTTP BRIDGE ======================
+
+function startBridgeServer() {
+  const MAX_BODY_BYTES = 12 * 1024 * 1024; // 12 MB (covers ~8 MB base64 image)
+
+  const sendJson = (res, status, data) => {
+    res.writeHead(status, {
+      'Content-Type': 'application/json',
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type, X-Bridge-Secret',
+    });
+    res.end(JSON.stringify(data));
+  };
+
+  const server = http.createServer(async (req, res) => {
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, {
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type, X-Bridge-Secret',
+        'Access-Control-Max-Age': '86400',
+      });
+      res.end();
+      return;
+    }
+
+    const urlPath = (req.url || '/').split('?')[0];
+
+    if (req.method === 'GET' && (urlPath === '/' || urlPath === '/health')) {
+      sendJson(res, 200, {
+        ok: true,
+        bot: client.user?.tag || 'starting',
+        ready: client.isReady(),
+        bridgeEnabled: Boolean(CONFIG.bridgeSecret),
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && urlPath === '/foundry') {
+      if (!CONFIG.bridgeSecret) {
+        sendJson(res, 503, { error: 'FOUNDRY_BRIDGE_SECRET is not set in Railway Variables.' });
+        return;
+      }
+
+      const providedSecret = String(req.headers['x-bridge-secret'] || '').trim();
+      if (providedSecret !== CONFIG.bridgeSecret) {
+        sendJson(res, 401, { error: 'Invalid bridge secret.' });
+        return;
+      }
+
+      if (!client.isReady()) {
+        sendJson(res, 503, { error: 'Discord bot is still starting up.' });
+        return;
+      }
+
+      let rawBody = '';
+      let byteLen = 0;
+      let tooLarge = false;
+
+      req.on('data', chunk => {
+        byteLen += chunk.length;
+        if (byteLen > MAX_BODY_BYTES) {
+          tooLarge = true;
+          req.destroy();
+          return;
+        }
+        rawBody += chunk.toString('utf8');
+      });
+
+      req.on('end', async () => {
+        if (tooLarge) {
+          sendJson(res, 413, { error: 'Payload too large (max 12 MB).' });
+          return;
+        }
+
+        try {
+          const body = JSON.parse(rawBody || '{}');
+          const targetMap = {
+            notifications: CONFIG.channelId,
+            dice: CONFIG.diceChannelId,
+            art: CONFIG.artChannelId,
+          };
+
+          const targetKey = String(body.target || 'dice').toLowerCase();
+          const targetChannelId = targetMap[targetKey];
+          if (!targetChannelId) {
+            sendJson(res, 400, {
+              error: `Channel ID for "${targetKey}" is not configured in Railway Variables.`,
+            });
+            return;
+          }
+
+          const channel = await client.channels.fetch(targetChannelId);
+          if (!channel || !channel.isTextBased()) {
+            sendJson(res, 404, { error: `Discord channel ${targetChannelId} not found.` });
+            return;
+          }
+
+          const msgPayload = {};
+          if (body.content) msgPayload.content = String(body.content);
+          if (Array.isArray(body.embeds) && body.embeds.length > 0) {
+            msgPayload.embeds = body.embeds;
+          }
+
+          if (body.imageBase64) {
+            const filename = String(body.imageFilename || 'foundry_art.png').replace(/[^a-zA-Z0-9._-]/g, '_');
+            const buffer = Buffer.from(body.imageBase64, 'base64');
+            msgPayload.files = [new AttachmentBuilder(buffer, { name: filename })];
+            if (msgPayload.embeds?.[0]) {
+              msgPayload.embeds[0].image = { url: `attachment://${filename}` };
+            }
+          }
+
+          if (!msgPayload.content && !msgPayload.embeds && !msgPayload.files) {
+            sendJson(res, 400, { error: 'Empty message payload.' });
+            return;
+          }
+
+          await channel.send(msgPayload);
+          console.log(`[FoundryBridge] Posted to #${targetKey} (${targetChannelId})`);
+          sendJson(res, 200, { ok: true, target: targetKey });
+        } catch (err) {
+          console.error('[FoundryBridge] Error:', err);
+          sendJson(res, 500, { error: err.message || 'Internal server error' });
+        }
+      });
+      return;
+    }
+
+    sendJson(res, 404, { error: 'Not found' });
+  });
+
+  server.listen(CONFIG.port, '0.0.0.0', () => {
+    console.log(
+      `[FoundryBridge] HTTP server listening on port ${CONFIG.port} (${
+        CONFIG.bridgeSecret ? 'enabled' : 'set FOUNDRY_BRIDGE_SECRET to enable'
+      })`,
+    );
+  });
+
+  return server;
+}
+
 // ====================== STARTUP & SHUTDOWN ======================
 
 client.once(Events.ClientReady, async () => {
@@ -492,6 +642,7 @@ client.once(Events.ClientReady, async () => {
   }
 
   startCronJobs();
+  startBridgeServer();
 });
 
 process.on('unhandledRejection', err => {
