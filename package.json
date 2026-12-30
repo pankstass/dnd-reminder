@@ -1,15 +1,17 @@
 {
   "name": "dnd-reminder-bot",
-  "version": "1.0.0",
-  "description": "",
+  "version": "2.0.0",
+  "description": "Unified Discord bot for campaign event reminders and reaction roles (Railway-ready)",
   "main": "index.js",
-  "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
-  },
-  "keywords": [],
-  "author": "",
-  "license": "ISC",
   "type": "commonjs",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node index.js",
+    "deploy": "node deploy-commands.js"
+  },
+  "license": "MIT",
   "dependencies": {
     "discord.js": "^14.27.0",
     "dotenv": "^18.0.8",

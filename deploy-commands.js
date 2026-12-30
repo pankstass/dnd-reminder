@@ -1,45 +1,29 @@
 require('dotenv').config();
-const { REST, Routes, SlashCommandBuilder } = require('discord.js');
+const { REST, Routes } = require('discord.js');
+const { commands } = require('./commands');
 
-const commands = [
-  new SlashCommandBuilder()
-    .setName('next')
-    .setDescription('Показать следующее Подземелье Безумного Стаса'),
-
-  new SlashCommandBuilder()
-    .setName('today')
-    .setDescription('Информация о сегодняшней игре'),
-
-  new SlashCommandBuilder()
-    .setName('events')
-    .setDescription('Список ближайших событий'),
-
-  new SlashCommandBuilder()
-    .setName('ping')
-    .setDescription('Проверить, работает ли бот'),
-
-  new SlashCommandBuilder()
-    .setName('time')
-    .setDescription('Показать текущее время сервера'),
-
-  new SlashCommandBuilder()
-    .setName('help')
-    .setDescription('Показать список всех команд'),
-].map(command => command.toJSON());
-
-const rest = new REST({ version: '10' }).setToken(process.env.TOKEN);
-
-(async () => {
-  try {
-    console.log('Регистрирую slash-команды...');
-
-    await rest.put(
-      Routes.applicationGuildCommands(process.env.CLIENT_ID, process.env.GUILD_ID),
-      { body: commands },
-    );
-
-    console.log('✅ Все команды успешно зарегистрированы!');
-  } catch (error) {
-    console.error('Ошибка при регистрации команд:', error);
+async function deployCommands() {
+  const { TOKEN, CLIENT_ID, GUILD_ID } = process.env;
+  if (!TOKEN || !CLIENT_ID || !GUILD_ID) {
+    throw new Error('Missing required env vars: TOKEN, CLIENT_ID, GUILD_ID');
   }
-})();
+
+  const rest = new REST({ version: '10' }).setToken(TOKEN);
+  console.log(`[Commands] Registering ${commands.length} guild slash commands...`);
+
+  await rest.put(
+    Routes.applicationGuildCommands(CLIENT_ID, GUILD_ID),
+    { body: commands },
+  );
+
+  console.log('[Commands] Slash commands registered successfully.');
+}
+
+if (require.main === module) {
+  deployCommands().catch(err => {
+    console.error('[Commands] Registration failed:', err);
+    process.exit(1);
+  });
+}
+
+module.exports = { deployCommands };

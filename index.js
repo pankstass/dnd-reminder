@@ -1,62 +1,151 @@
 require('dotenv').config();
-const { Client, GatewayIntentBits, Partials, Events, EmbedBuilder, MessageFlags } = require('discord.js');
+const fs = require('fs');
+const path = require('path');
+const {
+  Client,
+  GatewayIntentBits,
+  Partials,
+  Events,
+  EmbedBuilder,
+  MessageFlags,
+} = require('discord.js');
 const cron = require('node-cron');
+const { deployCommands } = require('./deploy-commands');
 
+// ====================== CONFIGURATION ======================
+const CONFIG = {
+  token: process.env.TOKEN || process.env.DISCORD_BOT_TOKEN,
+  guildId: process.env.GUILD_ID || process.env.DISCORD_GUILD_ID,
+  channelId: process.env.CHANNEL_ID,
+  pingRoleId: process.env.ROLE_ID || process.env.VISITOR_ROLE_ID || '',
+  eventNameFilter: (process.env.EVENT_NAME_FILTER || '').trim(),
+  timezone: process.env.TIMEZONE || 'Europe/Moscow',
+  dayReminderHour: Number.parseInt(process.env.DAY_REMINDER_HOUR || '10', 10),
+  dayReminderMinute: Number.parseInt(process.env.DAY_REMINDER_MINUTE || '0', 10),
+  eventIntervalDays: Number.parseInt(process.env.EVENT_INTERVAL_DAYS || '14', 10),
+  autoDeployCommands: (process.env.AUTO_DEPLOY_COMMANDS || 'true').toLowerCase() === 'true',
+  embedColor: 0x2F3136,
+};
+
+/**
+ * Loads reaction-role config from environment variables first,
+ * falling back to local `reaction_roles_config.json` if present.
+ */
+function loadReactionRolesConfig() {
+  const envMsgId = (process.env.ROLE_MESSAGE_ID || '').trim();
+  const envVisitor = (process.env.VISITOR_ROLE_ID || '').trim();
+  const envSpectator = (process.env.SPECTATOR_ROLE_ID || '').trim();
+
+  if (envMsgId && (envVisitor || envSpectator)) {
+    const map = {};
+    if (envVisitor) {
+      map['\u25aa\ufe0f'] = envVisitor; // ▪️
+      map['\u25aa'] = envVisitor;       // ▪ (fallback without variation selector)
+    }
+    if (envSpectator) {
+      map['\u25ab\ufe0f'] = envSpectator; // ▫️
+      map['\u25ab'] = envSpectator;       // ▫
+    }
+    return { messageId: envMsgId, emojiToRole: map };
+  }
+
+  const cfgPath = path.join(__dirname, 'reaction_roles_config.json');
+  if (fs.existsSync(cfgPath)) {
+    try {
+      const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+      const map = {};
+      for (const [emoji, roleId] of Object.entries(raw.emoji_to_role_id || {})) {
+        map[emoji] = String(roleId);
+        map[emoji.replace(/\ufe0f/g, '')] = String(roleId);
+      }
+      return { messageId: String(raw.message_id), emojiToRole: map };
+    } catch (err) {
+      console.error('[ReactionRoles] Failed to parse reaction_roles_config.json:', err);
+    }
+  }
+
+  return { messageId: null, emojiToRole: {} };
+}
+
+const REACTION_ROLES = loadReactionRolesConfig();
+
+// ====================== DISCORD CLIENT ======================
 const client = new Client({
   intents: [
     GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildMembers,
     GatewayIntentBits.GuildScheduledEvents,
-    GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.GuildMessageReactions,
   ],
-  partials: [Partials.GuildScheduledEvent],
+  partials: [
+    Partials.GuildScheduledEvent,
+    Partials.Message,
+    Partials.Channel,
+    Partials.Reaction,
+    Partials.User,
+  ],
 });
 
-// ====================== НАСТРОЙКИ ======================
-const CONFIG = {
-  eventNameIncludes: 'Подземелье Безумного Стаса',
-  timezone: 'Europe/Moscow',
-  dayReminderHour: 10,
-  dayReminderMinute: 0,
-  eventIntervalDays: 14, // раз в две недели
-};
-// =======================================================
+// Event cache & reminder deduplication (prevents duplicate 1h pings and API spam)
+const eventCache = { items: [], fetchedAt: 0 };
+const EVENT_CACHE_TTL_MS = 3 * 60 * 1000; // 3 minutes
+const sentOneHourKeys = new Set();
 
-client.once(Events.ClientReady, () => {
-  console.log(`✅ Бот запущен как ${client.user.tag}`);
-  startCronJobs();
-});
+// ====================== TIME & EVENT HELPERS ======================
 
-/**
- * Возвращает границы "сегодня" по Москве
- */
-function getMoscowDayBounds() {
+function getTimezoneOffsetMs(date, timeZone) {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    hour12: false,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  }).formatToParts(date);
+
+  const v = Object.fromEntries(parts.map(p => [p.type, p.value]));
+  const asUtc = Date.UTC(
+    Number(v.year),
+    Number(v.month) - 1,
+    Number(v.day),
+    Number(v.hour) === 24 ? 0 : Number(v.hour),
+    Number(v.minute),
+    Number(v.second),
+  );
+  return asUtc - date.getTime();
+}
+
+function getDayBounds(timeZone) {
   const now = new Date();
-  const moscowDateStr = now.toLocaleDateString('en-CA', { timeZone: CONFIG.timezone });
-  const [year, month, day] = moscowDateStr.split('-').map(Number);
+  const dateStr = now.toLocaleDateString('en-CA', { timeZone });
+  const [year, month, day] = dateStr.split('-').map(Number);
+  const offsetMs = getTimezoneOffsetMs(now, timeZone);
 
-  // 00:00 по Москве = 21:00 предыдущего дня UTC
-  const todayStart = Date.UTC(year, month - 1, day, 0, 0, 0) - (3 * 60 * 60 * 1000);
+  const todayStart = Date.UTC(year, month - 1, day, 0, 0, 0) - offsetMs;
   const todayEnd = todayStart + 24 * 60 * 60 * 1000;
-
   return { todayStart, todayEnd };
 }
 
-async function getScheduledEvents(guild) {
+async function getScheduledEvents(guild, { force = false } = {}) {
+  const now = Date.now();
+  if (!force && now - eventCache.fetchedAt < EVENT_CACHE_TTL_MS) {
+    return eventCache.items;
+  }
+
   try {
     const events = await guild.scheduledEvents.fetch();
     const filtered = [...events.values()]
-      .filter(e => e.name.includes(CONFIG.eventNameIncludes))
+      .filter(e => !CONFIG.eventNameFilter || e.name.includes(CONFIG.eventNameFilter))
       .sort((a, b) => a.scheduledStartTimestamp - b.scheduledStartTimestamp);
 
-    console.log(`[Events] Найдено событий: ${filtered.length}`);
-    filtered.forEach(e => {
-      console.log(`  - ${e.name} | ${new Date(e.scheduledStartTimestamp).toISOString()} | status: ${e.status}`);
-    });
-
+    eventCache.items = filtered;
+    eventCache.fetchedAt = now;
     return filtered;
   } catch (err) {
-    console.error('[Events] Ошибка при получении событий:', err);
-    return [];
+    console.error('[Events] Failed to fetch scheduled events:', err);
+    return eventCache.items;
   }
 }
 
@@ -65,33 +154,24 @@ function getNextEvent(events) {
   return events.find(e => e.scheduledStartTimestamp > now) || null;
 }
 
-/**
- * Если Discord не вернул следующее событие — считаем +14 дней от последнего известного
- */
+function getTodayEvent(events) {
+  const { todayStart, todayEnd } = getDayBounds(CONFIG.timezone);
+  return events.find(
+    e => e.scheduledStartTimestamp >= todayStart && e.scheduledStartTimestamp < todayEnd,
+  ) || null;
+}
+
 function calculateFallbackNextEvent(events) {
   if (events.length === 0) return null;
-
-  // Берём самое позднее известное событие
   const lastKnown = events[events.length - 1];
-  const nextTimestamp = lastKnown.scheduledStartTimestamp + (CONFIG.eventIntervalDays * 24 * 60 * 60 * 1000);
-
-  // Создаём "виртуальный" объект события
   return {
     id: null,
     guildId: lastKnown.guildId,
     name: lastKnown.name,
-    scheduledStartTimestamp: nextTimestamp,
+    scheduledStartTimestamp:
+      lastKnown.scheduledStartTimestamp + CONFIG.eventIntervalDays * 24 * 60 * 60 * 1000,
     status: 1,
   };
-}
-
-function getTodayEvent(events) {
-  const { todayStart, todayEnd } = getMoscowDayBounds();
-
-  return events.find(e =>
-    e.scheduledStartTimestamp >= todayStart &&
-    e.scheduledStartTimestamp < todayEnd
-  ) || null;
 }
 
 function ts(unixMs, style = 'F') {
@@ -99,276 +179,336 @@ function ts(unixMs, style = 'F') {
 }
 
 function getRoleMention() {
-  return process.env.ROLE_ID ? `<@&${process.env.ROLE_ID}>` : '';
+  return CONFIG.pingRoleId ? `<@&${CONFIG.pingRoleId}>` : '';
 }
 
 function createEventLink(event) {
-  if (!event.id) {
-    return null; // виртуальное событие — ссылки нет
-  }
+  if (!event || !event.id) return null;
   return `https://discord.com/events/${event.guildId}/${event.id}`;
 }
 
-// ====================== СООБЩЕНИЯ ======================
+function buildEventEmbed(title, event, note = '') {
+  const link = createEventLink(event);
+  const lines = [
+    `**${event.name}**`,
+    '',
+    `Date: ${ts(event.scheduledStartTimestamp, 'F')}`,
+    `Starts: ${ts(event.scheduledStartTimestamp, 'R')}`,
+    link
+      ? `Event: [Open in Discord](${link})`
+      : 'Event link will appear once Discord generates the next occurrence.',
+  ];
+  if (note) {
+    lines.push('', note);
+  }
+  return new EmbedBuilder()
+    .setTitle(title)
+    .setDescription(lines.join('\n'))
+    .setColor(CONFIG.embedColor);
+}
 
-async function sendNextEventMessage(channel, nextEvent) {
-  if (!nextEvent) {
-    await channel.send(`${getRoleMention()} ⚠️ Следующее событие «${CONFIG.eventNameIncludes}» не найдено.`);
+// ====================== REACTION ROLES ======================
+
+async function handleReactionChange(reaction, user, add) {
+  if (user.bot || !REACTION_ROLES.messageId) return;
+
+  try {
+    if (reaction.partial) await reaction.fetch();
+    if (reaction.message.partial) await reaction.message.fetch();
+  } catch (err) {
+    console.error('[ReactionRoles] Failed to fetch partial reaction:', err);
     return;
   }
 
-  const link = createEventLink(nextEvent);
-  const linkLine = link ? `🔗 [Открыть событие](${link})` : `⚠️ Ссылка появится позже (событие ещё не создано Discord)`;
+  if (reaction.message.id !== REACTION_ROLES.messageId) return;
+  const guild = reaction.message.guild;
+  if (!guild) return;
 
-  const content = [
-    `${getRoleMention()} Следующее **${CONFIG.eventNameIncludes}**`,
-    ``,
-    `📅 ${ts(nextEvent.scheduledStartTimestamp, 'F')}`,
-    `⏳ ${ts(nextEvent.scheduledStartTimestamp, 'R')}`,
-    ``,
-    linkLine,
-    ``,
-    `Не забудьте отметить **Интересно**!`,
-  ].join('\n');
+  const emojiKey = reaction.emoji.name || '';
+  const roleId =
+    REACTION_ROLES.emojiToRole[emojiKey] ||
+    REACTION_ROLES.emojiToRole[emojiKey.replace(/\ufe0f/g, '')];
+  if (!roleId) return;
 
-  await channel.send({ content });
+  const role = guild.roles.cache.get(roleId) || (await guild.roles.fetch(roleId).catch(() => null));
+  if (!role) return;
+
+  const member = await guild.members.fetch(user.id).catch(() => null);
+  if (!member || member.user.bot) return;
+
+  try {
+    if (add) {
+      await member.roles.add(role, 'Reaction role assignment');
+      console.log(`[ReactionRoles] + ${member.user.tag} -> ${role.name}`);
+    } else {
+      await member.roles.remove(role, 'Reaction role removal');
+      console.log(`[ReactionRoles] - ${member.user.tag} -> ${role.name}`);
+    }
+  } catch (err) {
+    console.error(`[ReactionRoles] Permission error for role "${role.name}":`, err.message);
+  }
 }
 
-async function sendDayReminder(channel, todayEvent) {
-  if (!todayEvent) return;
+client.on(Events.MessageReactionAdd, (reaction, user) => {
+  handleReactionChange(reaction, user, true);
+});
 
-  const link = createEventLink(todayEvent);
+client.on(Events.MessageReactionRemove, (reaction, user) => {
+  handleReactionChange(reaction, user, false);
+});
 
-  const content = [
-    `${getRoleMention()} ${ts(todayEvent.scheduledStartTimestamp, 'F')} **${CONFIG.eventNameIncludes}** — не забудьте.`,
-    ``,
-    `⏳ Начало ${ts(todayEvent.scheduledStartTimestamp, 'R')}`,
-    link ? `🔗 [Событие](${link})` : '',
-  ].filter(Boolean).join('\n');
+// Keep cache fresh whenever events are created/updated/deleted
+client.on(Events.GuildScheduledEventCreate, () => { eventCache.fetchedAt = 0; });
+client.on(Events.GuildScheduledEventUpdate, () => { eventCache.fetchedAt = 0; });
+client.on(Events.GuildScheduledEventDelete, () => { eventCache.fetchedAt = 0; });
 
-  await channel.send({ content });
-}
-
-async function sendOneHourReminder(channel, event) {
-  if (!event) return;
-
-  const link = createEventLink(event);
-
-  const content = [
-    `${getRoleMention()} Через **1 час** начинается **${CONFIG.eventNameIncludes}**!`,
-    ``,
-    `⏳ ${ts(event.scheduledStartTimestamp, 'R')}`,
-    link ? `🔗 [Событие](${link})` : '',
-  ].filter(Boolean).join('\n');
-
-  await channel.send({ content });
-}
-
-// ====================== CRON ======================
+// ====================== CRON NOTIFICATIONS ======================
 
 function startCronJobs() {
-  // 23:59 — анонс следующего события (ТОЛЬКО если сегодня была встреча)
-cron.schedule('59 23 * * *', async () => {
-  try {
-    console.log('[Cron 23:59] Запуск задачи');
-    const guild = await client.guilds.fetch(process.env.GUILD_ID);
-    const channel = await client.channels.fetch(process.env.CHANNEL_ID);
-    const events = await getScheduledEvents(guild);
-
-    const todayEvent = getTodayEvent(events);
-
-    if (!todayEvent) {
-      console.log('[Cron 23:59] Сегодня встречи не было — анонс не отправляем');
-      return;
-    }
-
-    console.log('[Cron 23:59] Сегодня была встреча → ищем следующее событие');
-
-    let nextEvent = getNextEvent(events.filter(e => e.id !== todayEvent.id));
-
-    // Если Discord не вернул следующее — считаем вручную +14 дней
-    if (!nextEvent) {
-      console.log('[Cron 23:59] Следующее событие не найдено в API, используем расчёт +14 дней');
-      nextEvent = calculateFallbackNextEvent(events);
-    }
-
-    await sendNextEventMessage(channel, nextEvent);
-  } catch (err) {
-    console.error('[Cron 23:59] Ошибка:', err);
+  if (!CONFIG.guildId || !CONFIG.channelId) {
+    console.warn('[Cron] GUILD_ID or CHANNEL_ID missing — scheduled reminders disabled.');
+    return;
   }
-}, { timezone: CONFIG.timezone });
 
-  // 10:00 — утреннее напоминание
-  cron.schedule(`${CONFIG.dayReminderMinute} ${CONFIG.dayReminderHour} * * *`, async () => {
-    try {
-      console.log('[Cron 10:00] Запуск утреннего напоминания');
-      const guild = await client.guilds.fetch(process.env.GUILD_ID);
-      const channel = await client.channels.fetch(process.env.CHANNEL_ID);
-      const events = await getScheduledEvents(guild);
+  // 23:59 — Post next session announcement if a session took place today
+  cron.schedule(
+    '59 23 * * *',
+    async () => {
+      try {
+        const guild = await client.guilds.fetch(CONFIG.guildId);
+        const channel = await client.channels.fetch(CONFIG.channelId);
+        const events = await getScheduledEvents(guild, { force: true });
+        const todayEvent = getTodayEvent(events);
 
-      const todayEvent = getTodayEvent(events);
-      if (todayEvent) {
-        await sendDayReminder(channel, todayEvent);
-      } else {
-        console.log('[Cron 10:00] Сегодняшнего события нет');
-      }
-    } catch (err) {
-      console.error('[Cron 10:00] Ошибка:', err);
-    }
-  }, { timezone: CONFIG.timezone });
+        if (!todayEvent) return;
 
-  // Каждую минуту — проверка за 1 час
-  cron.schedule('* * * * *', async () => {
-    try {
-      const guild = await client.guilds.fetch(process.env.GUILD_ID);
-      const channel = await client.channels.fetch(process.env.CHANNEL_ID);
-      const events = await getScheduledEvents(guild);
-      const now = Date.now();
-
-      for (const event of events) {
-        const timeUntilStart = event.scheduledStartTimestamp - now;
-        if (timeUntilStart > 59 * 60 * 1000 && timeUntilStart <= 60 * 60 * 1000) {
-          console.log(`[Cron 1h] Напоминание за 1 час: ${event.name}`);
-          await sendOneHourReminder(channel, event);
+        let nextEvent = getNextEvent(events.filter(e => e.id !== todayEvent.id));
+        if (!nextEvent) {
+          nextEvent = calculateFallbackNextEvent(events);
         }
-      }
-    } catch (err) {
-      console.error('[Cron 1h] Ошибка:', err);
-    }
-  }, { timezone: CONFIG.timezone });
+        if (!nextEvent) return;
 
-  console.log('Cron-задачи запущены');
+        const embed = buildEventEmbed(
+          '‹ Next Session ›',
+          nextEvent,
+          'Mark yourself as **Interested** on the event card.',
+        );
+        await channel.send({ content: getRoleMention() || undefined, embeds: [embed] });
+        console.log(`[Cron 23:59] Announced next session: ${nextEvent.name}`);
+      } catch (err) {
+        console.error('[Cron 23:59] Error:', err);
+      }
+    },
+    { timezone: CONFIG.timezone },
+  );
+
+  // Morning reminder (default 10:00)
+  cron.schedule(
+    `${CONFIG.dayReminderMinute} ${CONFIG.dayReminderHour} * * *`,
+    async () => {
+      try {
+        const guild = await client.guilds.fetch(CONFIG.guildId);
+        const channel = await client.channels.fetch(CONFIG.channelId);
+        const events = await getScheduledEvents(guild, { force: true });
+        const todayEvent = getTodayEvent(events);
+
+        if (!todayEvent) return;
+
+        const embed = buildEventEmbed('‹ Session Today ›', todayEvent);
+        await channel.send({ content: getRoleMention() || undefined, embeds: [embed] });
+        console.log(`[Cron Day] Sent day reminder for: ${todayEvent.name}`);
+      } catch (err) {
+        console.error('[Cron Day] Error:', err);
+      }
+    },
+    { timezone: CONFIG.timezone },
+  );
+
+  // Every minute — 1-hour reminder (cached fetch + strict deduplication)
+  cron.schedule(
+    '* * * * *',
+    async () => {
+      try {
+        const guild = await client.guilds.fetch(CONFIG.guildId);
+        const events = await getScheduledEvents(guild);
+        const now = Date.now();
+
+        for (const event of events) {
+          const msLeft = event.scheduledStartTimestamp - now;
+          if (msLeft > 58 * 60 * 1000 && msLeft <= 60 * 60 * 1000) {
+            const dedupeKey = `${event.id}:${event.scheduledStartTimestamp}`;
+            if (sentOneHourKeys.has(dedupeKey)) continue;
+
+            sentOneHourKeys.add(dedupeKey);
+            const channel = await client.channels.fetch(CONFIG.channelId);
+            const embed = buildEventEmbed('‹ Starting in 1 Hour ›', event);
+            await channel.send({ content: getRoleMention() || undefined, embeds: [embed] });
+            console.log(`[Cron 1h] Sent 1-hour reminder for: ${event.name}`);
+          }
+        }
+      } catch (err) {
+        console.error('[Cron 1h] Error:', err);
+      }
+    },
+    { timezone: CONFIG.timezone },
+  );
+
+  console.log(`[Cron] Jobs active (timezone: ${CONFIG.timezone}).`);
 }
 
-// ====================== КОМАНДЫ ======================
+// ====================== SLASH COMMANDS ======================
 
 client.on(Events.InteractionCreate, async interaction => {
   if (!interaction.isChatInputCommand()) return;
 
   const { commandName } = interaction;
+  const isEphemeral = ['ping', 'time', 'help'].includes(commandName);
 
   try {
-    // Сразу подтверждаем взаимодействие, чтобы не получить Unknown interaction
-    await interaction.deferReply();
+    await interaction.deferReply(isEphemeral ? { flags: MessageFlags.Ephemeral } : {});
 
     if (commandName === 'ping') {
       const latency = Date.now() - interaction.createdTimestamp;
       const apiLatency = Math.round(client.ws.ping);
-
       await interaction.editReply(
-        `🏓 **Понг!**\nЗадержка бота: **${latency} мс**\nЗадержка API: **${apiLatency} мс**\nБот работает нормально ✅`
+        `Pong. Bot latency: **${latency} ms** | Gateway: **${apiLatency} ms**`,
       );
+      return;
     }
 
-    else if (commandName === 'next') {
-      const events = await getScheduledEvents(interaction.guild);
-      let next = getNextEvent(events);
-
-      if (!next) {
-        next = calculateFallbackNextEvent(events);
-      }
-
-      if (!next) {
-        return interaction.editReply('Следующее событие не найдено.');
-      }
-
-      const link = createEventLink(next);
-      const linkLine = link
-        ? `🔗 [Открыть событие](${link})`
-        : `⚠️ Ссылка появится позже (событие ещё формирует Discord)`;
-
-      const content = [
-        `${getRoleMention()} **Следующее ${CONFIG.eventNameIncludes}**`,
-        ``,
-        `📅 ${ts(next.scheduledStartTimestamp, 'F')}`,
-        `⏳ ${ts(next.scheduledStartTimestamp, 'R')}`,
-        ``,
-        linkLine,
-      ].join('\n');
-
-      await interaction.editReply({ content });
-    }
-
-    else if (commandName === 'today') {
-      const events = await getScheduledEvents(interaction.guild);
-      const today = getTodayEvent(events);
-
-      if (!today) {
-        return interaction.editReply('На сегодня событий не запланировано.');
-      }
-
-      const link = createEventLink(today);
-
-      const content = [
-        `${getRoleMention()} **Сегодня: ${CONFIG.eventNameIncludes}**`,
-        ``,
-        `📅 ${ts(today.scheduledStartTimestamp, 'F')}`,
-        `⏳ ${ts(today.scheduledStartTimestamp, 'R')}`,
-        link ? `🔗 [Событие](${link})` : '',
-      ].filter(Boolean).join('\n');
-
-      await interaction.editReply({ content });
-    }
-
-    else if (commandName === 'events') {
-      const events = await getScheduledEvents(interaction.guild);
-      const upcoming = events.filter(e => e.scheduledStartTimestamp > Date.now()).slice(0, 5);
-
-      if (upcoming.length === 0) {
-        return interaction.editReply('Ближайших событий не найдено.');
-      }
-
-      const list = upcoming.map((e, i) => {
-        const link = createEventLink(e);
-        return `**${i + 1}.** ${ts(e.scheduledStartTimestamp, 'f')} — ${ts(e.scheduledStartTimestamp, 'R')}${link ? `\n🔗 [Ссылка](${link})` : ''}`;
-      }).join('\n\n');
-
-      const embed = new EmbedBuilder()
-        .setTitle('📅 Ближайшие события')
-        .setDescription(list)
-        .setColor(0x5865F2)
-        .setFooter({ text: `Найдено: ${upcoming.length}` });
-
-      await interaction.editReply({ embeds: [embed] });
-    }
-
-    else if (commandName === 'time') {
+    if (commandName === 'time') {
       const now = Date.now();
       await interaction.editReply(
-        `🕒 Текущее время (по настройкам бота):\n${ts(now, 'F')}\n\nЧасовой пояс: **${CONFIG.timezone}**`
+        `Current time: ${ts(now, 'F')}\nTimezone: **${CONFIG.timezone}**`,
       );
+      return;
     }
 
-    else if (commandName === 'help') {
+    if (commandName === 'help') {
       const embed = new EmbedBuilder()
-        .setTitle('📖 Команды бота')
-        .setDescription('Список доступных команд:')
+        .setTitle('‹ Bot Commands ›')
+        .setColor(CONFIG.embedColor)
         .addFields(
-          { name: '/next', value: 'Показать следующее событие' },
-          { name: '/today', value: 'Информация о сегодняшнем событии' },
-          { name: '/events', value: 'Список ближайших событий' },
-          { name: '/ping', value: 'Проверить, работает ли бот' },
-          { name: '/time', value: 'Показать текущее время сервера' },
-          { name: '/help', value: 'Показать это сообщение' },
-        )
-        .setColor(0x57F287);
+          { name: '/next', value: 'Show the next scheduled session' },
+          { name: '/today', value: 'Show today\'s scheduled session' },
+          { name: '/events', value: 'List up to 5 upcoming sessions' },
+          { name: '/ping', value: 'Check bot latency and status' },
+          { name: '/time', value: 'Show current server time' },
+          { name: '/help', value: 'Display this command list' },
+        );
+      await interaction.editReply({ embeds: [embed] });
+      return;
+    }
+
+    if (!interaction.guild) {
+      await interaction.editReply('This command can only be used inside a server.');
+      return;
+    }
+
+    if (commandName === 'next') {
+      const events = await getScheduledEvents(interaction.guild, { force: true });
+      const next = getNextEvent(events) || calculateFallbackNextEvent(events);
+      if (!next) {
+        await interaction.editReply('No upcoming sessions found.');
+        return;
+      }
+      await interaction.editReply({ embeds: [buildEventEmbed('‹ Next Session ›', next)] });
+      return;
+    }
+
+    if (commandName === 'today') {
+      const events = await getScheduledEvents(interaction.guild, { force: true });
+      const today = getTodayEvent(events);
+      if (!today) {
+        await interaction.editReply('No sessions scheduled for today.');
+        return;
+      }
+      await interaction.editReply({ embeds: [buildEventEmbed('‹ Session Today ›', today)] });
+      return;
+    }
+
+    if (commandName === 'events') {
+      const events = await getScheduledEvents(interaction.guild, { force: true });
+      const upcoming = events
+        .filter(e => e.scheduledStartTimestamp > Date.now())
+        .slice(0, 5);
+
+      if (upcoming.length === 0) {
+        await interaction.editReply('No upcoming sessions scheduled.');
+        return;
+      }
+
+      const list = upcoming
+        .map((e, i) => {
+          const link = createEventLink(e);
+          const linkText = link ? ` — [Open](${link})` : '';
+          return `**${i + 1}. ${e.name}**\n${ts(e.scheduledStartTimestamp, 'f')} (${ts(e.scheduledStartTimestamp, 'R')})${linkText}`;
+        })
+        .join('\n\n');
+
+      const embed = new EmbedBuilder()
+        .setTitle('‹ Upcoming Sessions ›')
+        .setDescription(list)
+        .setColor(CONFIG.embedColor)
+        .setFooter({ text: `Total: ${upcoming.length}` });
 
       await interaction.editReply({ embeds: [embed] });
     }
-
   } catch (err) {
-    console.error(`Ошибка в команде ${commandName}:`, err);
-
+    console.error(`[Command /${commandName}] Error:`, err);
     try {
       if (interaction.deferred || interaction.replied) {
-        await interaction.editReply('Произошла ошибка при выполнении команды.');
+        await interaction.editReply('An error occurred while executing this command.');
       } else {
-        await interaction.reply({ content: 'Произошла ошибка при выполнении команды.', flags: MessageFlags.Ephemeral });
+        await interaction.reply({
+          content: 'An error occurred while executing this command.',
+          flags: MessageFlags.Ephemeral,
+        });
       }
-    } catch (e) {
-      console.error('Не удалось отправить сообщение об ошибке:', e);
+    } catch (_) {
+      // Ignore secondary reply failure
     }
   }
 });
 
-client.login(process.env.TOKEN);
+// ====================== STARTUP & SHUTDOWN ======================
+
+client.once(Events.ClientReady, async () => {
+  console.log(`[Ready] Logged in as ${client.user.tag}`);
+  console.log(
+    `[ReactionRoles] ${
+      REACTION_ROLES.messageId
+        ? `Watching message ${REACTION_ROLES.messageId}`
+        : 'Disabled (set ROLE_MESSAGE_ID to enable)'
+    }`,
+  );
+
+  if (CONFIG.autoDeployCommands && process.env.CLIENT_ID && CONFIG.guildId) {
+    try {
+      await deployCommands();
+    } catch (err) {
+      console.error('[Startup] Auto-deploy commands failed:', err.message);
+    }
+  }
+
+  startCronJobs();
+});
+
+process.on('unhandledRejection', err => {
+  console.error('[Process] Unhandled rejection:', err);
+});
+
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.on(signal, () => {
+    console.log(`[Process] Received ${signal}, shutting down cleanly...`);
+    client.destroy();
+    process.exit(0);
+  });
+}
+
+if (!CONFIG.token) {
+  console.error('Fatal: TOKEN environment variable is missing.');
+  process.exit(1);
+}
+
+client.login(CONFIG.token);
