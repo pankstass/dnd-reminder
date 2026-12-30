@@ -1,4 +1,4 @@
-require('dotenv').config();
+require('dotenv').config({ quiet: true });
 const fs = require('fs');
 const path = require('path');
 const {
@@ -14,7 +14,7 @@ const { deployCommands } = require('./deploy-commands');
 
 // ====================== CONFIGURATION ======================
 const CONFIG = {
-  token: process.env.TOKEN || process.env.DISCORD_BOT_TOKEN,
+  token: (process.env.TOKEN || process.env.DISCORD_BOT_TOKEN || '').trim().replace(/^["']|["']$/g, ''),
   guildId: process.env.GUILD_ID || process.env.DISCORD_GUILD_ID,
   channelId: process.env.CHANNEL_ID,
   pingRoleId: process.env.ROLE_ID || process.env.VISITOR_ROLE_ID || '',
@@ -506,9 +506,45 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
   });
 }
 
+client.on(Events.Error, err => {
+  console.error('[Discord Error]', err);
+});
+
+client.on(Events.Warn, msg => {
+  console.warn('[Discord Warn]', msg);
+});
+
+client.on(Events.ShardError, err => {
+  console.error('[Shard Error]', err);
+});
+
+client.on(Events.ShardDisconnect, (event, shardId) => {
+  console.error(`[Shard ${shardId} Disconnect] code=${event.code} reason=${event.reason || 'none'}`);
+});
+
+client.rest.on('rateLimited', info => {
+  console.warn(`[REST RateLimit] route=${info.route} retryAfter=${info.timeToReset}ms global=${info.global}`);
+});
+
 if (!CONFIG.token) {
   console.error('Fatal: TOKEN environment variable is missing.');
   process.exit(1);
 }
 
-client.login(CONFIG.token);
+console.log(`[Startup] Logging in to Discord (token length: ${CONFIG.token.length})...`);
+
+const loginWatchdog = setTimeout(() => {
+  if (!client.isReady()) {
+    console.warn(
+      '[Startup] Still waiting for Discord Gateway after 20s. ' +
+      'Check: 1) Server Members Intent enabled in Discord Developer Portal, ' +
+      '2) TOKEN is valid, 3) Railway region/IP not rate-limited by Discord.',
+    );
+  }
+}, 20_000);
+loginWatchdog.unref();
+
+client.login(CONFIG.token).catch(err => {
+  console.error('[Login Fatal]', err.code || err.name, '-', err.message);
+  process.exit(1);
+});
